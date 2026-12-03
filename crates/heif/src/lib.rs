@@ -369,6 +369,12 @@ fn choose_thumbnail(ctx: &Context<'_>, min_edge: u32) -> Option<u32> {
             // an unreadable grid fails in `decode_item` too: not a candidate
             Err(_) => continue,
         };
+        // Only an HEVC picture (or a grid of them) decodes here. Sony's HIF carries a 160 × 120
+        // JPEG thumbnail beside its HEVC ones; were it chosen, `decode_item` would fail with no
+        // fallback to the larger HEVC thumbnail, and the caller would decode the whole photo.
+        if grid.is_none() && p.hvcc.is_none() {
+            continue;
+        }
         if let Some((_, tiles)) = grid {
             // every reference is rebuilt and decoded, repeats included, so each is charged;
             // the properties are checked once per distinct tile
