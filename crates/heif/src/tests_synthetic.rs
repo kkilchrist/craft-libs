@@ -106,6 +106,15 @@ fn container_transforms_are_applied_like_libheif() {
     assert_eq!((d.width, d.height, at(&d, 3, 2)), (w, h, luma(3, 2)));
 }
 
+/// A JPEG thumbnail smaller than the HEVC one is passed over, not chosen and failed on: the caller
+/// gets the HEVC thumbnail instead of falling back to the whole photo.
+#[test]
+fn a_jpeg_thumbnail_is_passed_over_for_an_hevc_one() {
+    let spec = Spec { thumbnail: Some(&|_, _| [77, 128, 128]), jpeg_thumbnail: true, ..Spec::new(64, 64, &grey) };
+    let t = decode_thumbnail(&build(&spec), 8, &Options::default()).unwrap().unwrap();
+    assert_eq!((t.width, t.height), (32, 32));
+}
+
 #[test]
 fn metadata_aux_images_and_thumbnails() {
     let icc = b"not parsed here: carried verbatim".to_vec();

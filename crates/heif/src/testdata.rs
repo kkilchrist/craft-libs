@@ -57,6 +57,10 @@ pub struct Spec<'a> {
     /// When nonzero, a thumbnail that is a grid of `n` × `n` references to one tile, written
     /// after any `thumbnail` item (a hostile file, as with `alpha_tile_repeats`).
     pub thumbnail_tile_repeats: u8,
+    /// A JPEG-coded thumbnail item of a quarter of the size, written before any `thumbnail` (Sony's
+    /// HIF carries one of 160 × 120 beside its HEVC thumbnails). Its bytes are not a real JPEG: a
+    /// decoder must pass it over rather than read it.
+    pub jpeg_thumbnail: bool,
 }
 
 impl<'a> Spec<'a> {
@@ -74,6 +78,7 @@ impl<'a> Spec<'a> {
             stereo: false,
             alpha_tile_repeats: 0,
             thumbnail_tile_repeats: 0,
+            jpeg_thumbnail: false,
         }
     }
 }
@@ -578,6 +583,13 @@ pub fn build(spec: &Spec<'_>) -> Vec<u8> {
     }
     for urn in &spec.ignored_aux {
         aux(&mut f, urn, &|x, y| [((x + y) % 256) as u16, 0, 0]);
+    }
+    if spec.jpeg_thumbnail {
+        let mut size = (spec.width / 4).to_be_bytes().to_vec();
+        size.extend_from_slice(&(spec.height / 4).to_be_bytes());
+        let ispe = f.prop(full_box(b"ispe", 0, &size));
+        let id = f.add(b"jpeg", vec![0xff, 0xd8, 0xff, 0xd9], vec![(ispe, false)]);
+        f.refs.push((b"thmb", id, vec![primary]));
     }
     if let Some(sample) = spec.thumbnail {
         // Half the size, with the primary image's colour and orientation (not its crop).
