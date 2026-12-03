@@ -91,6 +91,60 @@ pub fn read(bytes: &[u8]) -> Result<(Option<Vec<u8>>, Option<String>), Error> {
     Ok((exif, xmp))
 }
 
+/// The declared `[start, end)` of the file's top-level `meta` box, read from the box headers in
+/// `head` (the file's first bytes); the box may run past `head`. `None` when `head` is not HEIF or
+/// holds no `meta` header (one after a box of unknown size, or past `head`, can't be found here).
+///
+/// With [`exif_ranges`], this lets a reader that fetches byte ranges (a slow disk, a network share)
+/// read a photo's EXIF without the rest of the file: `head`, then `meta`, then the EXIF item.
+pub fn meta_extent(head: &[u8]) -> Option<(u64, u64)> {
+    if !is_heif(head) {
+        return None;
+    }
+    let mut at = 0u64;
+    for _ in 0..MAX_BOXES {
+        let start = usize::try_from(at).ok()?;
+        let size = be32(head, start)?;
+        let kind = head.get(start.checked_add(4)?..start.checked_add(8)?)?;
+        let len = match size {
+            // a box of unknown size runs to the end of the file: nothing after it is a box
+            0 => return (kind == b"meta").then_some((at, u64::MAX)),
+            1 => be64(head, start.checked_add(8)?)?,
+            n => u64::from(n),
+        };
+        let end = at.checked_add(len.max(8))?;
+        if kind == b"meta" {
+            return Some((at, end));
+        }
+        at = end;
+    }
+    None
+}
+
+/// The byte ranges of the file that hold the photo's EXIF items, in the order [`read`] tries them,
+/// once `bytes` holds the file's `ftyp` and `meta` boxes (the rest may be absent: zeros). An item
+/// stored in the `meta` box's own `idat`, built from other items or kept in another file adds no
+/// range. A range whose length the file leaves open runs to the end of `bytes`.
+///
+/// [`read`] of a buffer of the file's length in which `ftyp`, `meta` and these ranges hold the
+/// file's bytes gives the same EXIF as [`read`] of the whole file.
+pub fn exif_ranges(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let Some(c) = Container::read(bytes, MAX_CANDIDATES) else { return Vec::new() };
+    let Some(iloc) = &c.iloc else { return Vec::new() };
+    let mut order: Vec<(u8, usize)> =
+        c.items.iter().enumerate().filter(|(_, it)| it.kind == Kind::Exif).filter_map(|(i, it)| Some((it.rank(c.primary.is_some())?, i))).collect();
+    order.sort_by_key(|&(rank, _)| rank);
+    let mut out = Vec::new();
+    for (_, i) in order {
+        if let Some(Some(place)) = c.places.get(i)
+            && let Some(ranges) = iloc.file_ranges(place, bytes.len() as u64)
+        {
+            out.extend(ranges);
+        }
+    }
+    out
+}
+
 /// Every EXIF and XMP item of a HEIF file, whichever image it describes, in `iinf` order. An error
 /// only when the file is not HEIF ([`is_heif`]); a file without a `meta` box has no items.
 ///
@@ -632,6 +686,27 @@ impl<'a> Iloc<'a> {
             out.extend_from_slice(piece);
         }
         Gathered::Bytes(out)
+    }
+
+    /// Where an item stored in this file (construction method 0) lies: one `[start, end)` per
+    /// extent, a length of 0 running to `file_len`. `None` for an item kept elsewhere.
+    fn file_ranges(&self, place: &Place, file_len: u64) -> Option<Vec<(u64, u64)>> {
+        if place.data_reference != 0 || place.method != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(place.extents.min(64));
+        let mut at = place.extents_at;
+        for _ in 0..place.extents {
+            let field = at.checked_add(self.index_size)?;
+            let offset = uint(self.data, field, self.offset_size)?;
+            let field = field.checked_add(self.offset_size)?;
+            let length = uint(self.data, field, self.length_size)?;
+            at = field.checked_add(self.length_size)?;
+            let start = place.base.checked_add(offset)?;
+            let end = if length == 0 { file_len } else { start.checked_add(length)? };
+            out.push((start, end.min(file_len)));
+        }
+        Some(out)
     }
 
     /// The extent at `at`: its bytes in `source` (a length of 0 runs to the end) and where the
