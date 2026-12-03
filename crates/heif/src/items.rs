@@ -48,6 +48,9 @@ pub const MAX_SCANNED: usize = 1024;
 pub const MAX_ITEM: usize = 16 << 20;
 /// The most bytes [`scan`] gathers over all items.
 pub const MAX_SCANNED_BYTES: usize = 64 << 20;
+/// The most extents [`exif_ranges`] takes from one EXIF item, and in all: a camera writes one. A
+/// reader that fetches each range must not be handed thousands of tiny ones.
+pub const MAX_EXIF_RANGES: usize = 16;
 
 /// Does the `ftyp` box name a HEIF or AVIF brand (and not CR3 or JPEG XL)?
 pub fn is_heif(bytes: &[u8]) -> bool {
@@ -124,7 +127,8 @@ pub fn meta_extent(head: &[u8]) -> Option<(u64, u64)> {
 /// The byte ranges of the file that hold the photo's EXIF items, in the order [`read`] tries them,
 /// once `bytes` holds the file's `ftyp` and `meta` boxes (the rest may be absent: zeros). An item
 /// stored in the `meta` box's own `idat`, built from other items or kept in another file adds no
-/// range. A range whose length the file leaves open runs to the end of `bytes`.
+/// range, and so does one past [`MAX_EXIF_RANGES`] extents in all. A range whose length the file
+/// leaves open runs to the end of `bytes`.
 ///
 /// [`read`] of a buffer of the file's length in which `ftyp`, `meta` and these ranges hold the
 /// file's bytes gives the same EXIF as [`read`] of the whole file.
@@ -137,6 +141,7 @@ pub fn exif_ranges(bytes: &[u8]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for (_, i) in order {
         if let Some(Some(place)) = c.places.get(i)
+            && place.extents <= MAX_EXIF_RANGES.saturating_sub(out.len())
             && let Some(ranges) = iloc.file_ranges(place, bytes.len() as u64)
         {
             out.extend(ranges);

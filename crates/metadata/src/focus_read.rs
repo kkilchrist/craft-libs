@@ -199,8 +199,10 @@ fn heif_inner(r: &mut Reader, head: Vec<u8>) -> io::Result<Option<FocusPoint>> {
     if ranges.is_empty() {
         return Ok(None);
     }
+    // (at most `MAX_EXIF_RANGES`, widened to the read granularity as the TIFF walk's are)
     for (a, b) in ranges {
-        if !load(r, &mut buf, &mut loaded, a, b)? {
+        let (wa, wb) = ((a / ALIGN) * ALIGN, b.div_ceil(ALIGN).saturating_mul(ALIGN));
+        if !load(r, &mut buf, &mut loaded, wa, wb)? {
             return Ok(None);
         }
     }
