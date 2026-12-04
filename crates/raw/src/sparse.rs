@@ -180,6 +180,73 @@ pub fn preview_plan(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
     plan(bytes, loaded, true)
 }
 
+/// [`preview_plan`] for [`crate::embedded_preview_covering`]`(bytes, min_edge)`, which takes the smallest embedded
+/// preview that covers `min_edge`: a TIFF-based raw's metadata, the head and tail of every preview its tags point
+/// at, and then only the preview that call takes, where [`preview_plan`] reads every preview. A Sony ARW keeps a
+/// 1616 px JPEG of about 100 KB beside a full-size one of 1 to 5 MB, so a grid thumbnail reads the small one.
+///
+/// Once it says [`HeaderPlan::Ready`], [`crate::embedded_preview_covering`] on the buffer gives what it gives on the
+/// whole file. No header probe is promised: the plan leaves out sample data a header probe may read (an ARW6's
+/// tiles). Anything but a TIFF-based raw (CR3, RAF, ORF and the rest) gets [`preview_plan`].
+pub fn preview_plan_covering(bytes: &[u8], loaded: &Ranges, min_edge: u32) -> HeaderPlan {
+    let mut w = Want::new(bytes, loaded);
+    if !w.want(0, 16) {
+        return w.into_plan().unwrap_or(HeaderPlan::Whole("file too short"));
+    }
+    let tiff_raw = Tiff::sniff(bytes).is_some()
+        && !bytes.get(..4).is_some_and(|m| matches!(m, b"IIRO" | b"IIRS" | b"MMOR"))
+        && crate::probe(bytes) != Some(RawFormat::Orf);
+    if !tiff_raw {
+        return preview_plan(bytes, loaded);
+    }
+    match covering_header(bytes, loaded) {
+        HeaderPlan::Ready => crate::preview::covering_plan(bytes, loaded, min_edge),
+        other => other,
+    }
+}
+
+/// Everything of a TIFF-based raw but its large images (each but its first [`HEAD`] bytes) and the large JPEGs its
+/// IFDs point at with `JPEGInterchangeFormat` (where a Sony ARW keeps its full-size one): the metadata the preview
+/// candidates are found from.
+fn covering_header(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
+    let len = bytes.len() as u64;
+    let mut w = Want::new(bytes, loaded);
+    let meta = match walk_tiff(&mut w, 0, bytes, &[]) {
+        Ok(meta) => meta,
+        Err(why) => return HeaderPlan::Whole(why),
+    };
+    if let Some(plan) = w.into_plan() {
+        return plan;
+    }
+    let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
+    let mut holes = Ranges::new();
+    let mut hole = |chunks: &[(u64, u64)]| {
+        if chunks.iter().fold(0u64, |n, c| n.saturating_add(c.1)) >= BULK {
+            for (i, &(offset, size)) in chunks.iter().enumerate() {
+                let start = if i == 0 { offset.saturating_add(HEAD) } else { offset };
+                holes.insert(start, offset.saturating_add(size).min(len));
+            }
+        }
+    };
+    for ifd in tiff.all_ifds() {
+        match ifd.image() {
+            Ok(info) => hole(&info.chunks(len).iter().map(|c| (c.offset, c.len)).collect::<Vec<_>>()),
+            // a raw IFD without the tags a TIFF image needs (an older CR2's) still lists its strips
+            Err(_) => {
+                if let (Some(offsets), Some(counts)) = (ifd.u64s(t::STRIP_OFFSETS), ifd.u64s(t::STRIP_BYTE_COUNTS))
+                    && offsets.len() == counts.len()
+                {
+                    hole(&offsets.into_iter().zip(counts).collect::<Vec<_>>());
+                }
+            }
+        }
+        if let (Some(off), Some(size)) = (ifd.u64(t::JPEG_INTERCHANGE_FORMAT), ifd.u64(t::JPEG_INTERCHANGE_FORMAT_LENGTH)) {
+            hole(&[(off, size)]);
+        }
+    }
+    finish(len, loaded, &holes, &meta, || HeaderPlan::Ready)
+}
+
 fn plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     let mut w = Want::new(bytes, loaded);
     if !w.want(0, 16) {
@@ -769,5 +836,107 @@ mod tests {
         });
         let plan = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("header_plan took longer than 20 s");
         assert!(!matches!(plan, HeaderPlan::Need(_)), "{plan:?}");
+    }
+
+    /// A DNG-shaped raw with two JPEG-compressed previews of one shape — full size and a small copy — and a CFA strip;
+    /// each JPEG is a SOI, an APP1 segment, a frame header, `fill` bytes and an EOI.
+    fn raw_with_two_previews(big_fill: usize, small_fill: usize) -> Vec<u8> {
+        use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+        let jpeg = |w: u16, h: u16, fill: usize| {
+            let ([h0, h1], [w0, w1]) = (h.to_be_bytes(), w.to_be_bytes());
+            let app1 = [&[0xffu8, 0xe1, 0x00, 0x22][..], b"Exif\0\0", &[0x11; 26]].concat();
+            [&[0xffu8, 0xd8][..], &app1, &[0xff, 0xc0, 0, 0x0b, 8, h0, h1, w0, w1, 1, 1, 0x11, 0], &vec![0x55; fill], &[0xff, 0xd9]].concat()
+        };
+        let preview = |w: u16, h: u16, fill: usize| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(t::COMPRESSION, Value::Short(vec![7]));
+            ifd.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::RGB]));
+            ifd.set(t::IMAGE_WIDTH, Value::Long(vec![u32::from(w)]));
+            ifd.set(t::IMAGE_LENGTH, Value::Long(vec![u32::from(h)]));
+            ifd.set_image(ImageData::Strips { rows_per_strip: u32::from(h), strips: vec![jpeg(w, h, fill)] });
+            ifd
+        };
+        let mut big = preview(6000, 4000, big_fill);
+        big.set(t::MAKE, Value::Ascii("Synthetic".into()));
+        big.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+        let small = preview(1620, 1080, small_fill);
+        let mut raw = IfdBuilder::new();
+        raw.set(t::COMPRESSION, Value::Short(vec![1]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![6000]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![4000]));
+        raw.set_image(ImageData::Strips { rows_per_strip: 4000, strips: vec![vec![0x33u8; 3_000_000]] });
+        TiffWriter::default().write(&[big, small, raw]).expect("the fixture writes")
+    }
+
+    /// Runs [`preview_plan_covering`] to its end from a 64 KiB prefix; the buffer's unloaded bytes are `fill`.
+    fn run_covering(file: &[u8], min_edge: u32, fill: u8) -> (HeaderPlan, Vec<u8>, Ranges) {
+        let mut buf = vec![fill; file.len()];
+        let mut loaded = Ranges::new();
+        let prefix = file.len().min(64 * 1024);
+        buf[..prefix].copy_from_slice(&file[..prefix]);
+        loaded.insert(0, prefix as u64);
+        for _ in 0..32 {
+            match preview_plan_covering(&buf, &loaded, min_edge) {
+                HeaderPlan::Need(r) => {
+                    for &(a, b) in r.spans() {
+                        assert!(!loaded.overlaps(a, b), "asked again for {a}..{b}");
+                        buf[a as usize..b as usize].copy_from_slice(&file[a as usize..b as usize]);
+                        loaded.insert(a, b);
+                    }
+                }
+                done => return (done, buf, loaded),
+            }
+        }
+        panic!("no answer after 32 rounds");
+    }
+
+    /// A thumbnail-sized request reads the small preview and not the full-size one, and the preview it gives is the
+    /// whole file's; a request the small one can't cover reads the full-size one. Whatever the unloaded bytes hold.
+    #[test]
+    fn a_covering_plan_reads_only_the_preview_it_takes() {
+        let file = raw_with_two_previews(2_000_000, 120_000);
+        for fill in [0u8, 0xff] {
+            for (edge, reads_big) in [(512, false), (1620, false), (2048, true)] {
+                let (plan, buf, loaded) = run_covering(&file, edge, fill);
+                assert_eq!(plan, HeaderPlan::Ready, "edge {edge}, fill {fill:#x}");
+                let expected = crate::embedded_preview_covering(&file, edge).expect("a preview");
+                assert_eq!(crate::embedded_preview_covering(&buf, edge), Some(expected), "edge {edge}, fill {fill:#x}");
+                let read = loaded.total();
+                if reads_big {
+                    assert!(read > 2_000_000, "edge {edge}: {read} bytes");
+                } else {
+                    assert!(read < 600_000, "edge {edge}: read {read} bytes, the full-size preview too");
+                }
+            }
+        }
+    }
+
+    /// A preview with no end marker in its tail (padding past it, or a damaged one) is read whole: where its end is cut
+    /// depends on bytes the tail doesn't hold.
+    #[test]
+    fn a_preview_without_an_end_marker_in_its_tail_is_read_whole() {
+        let mut file = raw_with_two_previews(2_000_000, 120_000);
+        // the small preview's EOI, the last FF D9 before the CFA strip's 0x33 bytes: overwritten
+        let eoi = file.windows(3).rposition(|w| w == [0xff, 0xd9, 0x33]).or_else(|| file.windows(2).rposition(|w| w == [0xff, 0xd9]));
+        let eoi = eoi.expect("an end marker");
+        file[eoi + 1] = 0x00;
+        let (plan, buf, _) = run_covering(&file, 512, 0);
+        assert!(matches!(plan, HeaderPlan::Ready | HeaderPlan::Whole(_)), "{plan:?}");
+        if plan == HeaderPlan::Ready {
+            assert_eq!(crate::embedded_preview_covering(&buf, 512), crate::embedded_preview_covering(&file, 512));
+        }
+    }
+
+    /// Not a TIFF-based raw: the plan is [`preview_plan`]'s.
+    #[test]
+    fn other_layouts_get_the_preview_plan() {
+        let file = [b"FUJIFILMCCD-RAW 0201FF383501".as_slice(), &[0u8; 200]].concat();
+        let loaded = {
+            let mut r = Ranges::new();
+            r.insert(0, file.len() as u64);
+            r
+        };
+        assert_eq!(preview_plan_covering(&file, &loaded, 512), preview_plan(&file, &loaded));
     }
 }

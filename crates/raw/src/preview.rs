@@ -377,6 +377,27 @@ fn preview_covering(bytes: &[u8], min_edge: Option<u32>, jpeg_only: bool) -> Opt
         return scan_for_jpeg(bytes);
     }
     let tiff = Tiff::parse(bytes).ok()?;
+    let mut found = tiff_candidates(bytes, &tiff);
+    bound_candidates(&mut found, bytes.len());
+    let best = choose(&found, min_edge, jpeg_only).map(|s| if is_jxl(s) { s.to_vec() } else { trim_eoi(s).to_vec() });
+    // a TIFF raw whose preview no tag points to: one we can't decode (Leaf MOS), or Epson ERF (in its maker note)
+    // Container capability must not remove the scan fallback for unsupported modes and damaged preview pointers.
+    let best = best.or_else(|| {
+        format
+            .filter(|f| {
+                !f.is_supported() || matches!(f, crate::RawFormat::Erf | crate::RawFormat::Orf | crate::RawFormat::Cr2 | crate::RawFormat::Dng)
+            })
+            .and_then(|_| scan_for_jpeg(bytes))
+    });
+    // Hasselblad 3FR / FFF carry no JPEG, only uncompressed RGB images: one wrapped as a baseline TIFF
+    #[cfg(feature = "hasselblad")]
+    let best = best.or_else(|| (format == Some(crate::RawFormat::CfaTiff)).then(|| crate::hasselblad::rgb_preview(&tiff, bytes)).flatten());
+    best
+}
+
+/// Every preview a TIFF-based raw's tags point at (IFD images and `JPEGInterchangeFormat` pointers, maker-note
+/// preview IFDs, an Olympus CameraSettings preview), before [`bound_candidates`] drops the unusable ones.
+fn tiff_candidates<'a>(bytes: &'a [u8], tiff: &Tiff) -> Vec<&'a [u8]> {
     let mut found: Vec<&[u8]> = Vec::new();
     // the walks of pointers past the file's end share one budget (see file_span)
     let mut budget = scan_budget(bytes.len());
@@ -402,26 +423,95 @@ fn preview_covering(bytes: &[u8], min_edge: Option<u32>, jpeg_only: bool) -> Opt
     if let Some(p) = crate::orf::preview(bytes) {
         found.push(p);
     }
-    bound_candidates(&mut found, bytes.len());
+    found
+}
+
+/// The preview [`preview_covering`] takes among a TIFF-based raw's bounded candidates: the largest displayable one,
+/// or with `min_edge` the smallest copy of it that covers that edge ([`smallest_covering`]).
+fn choose<'a>(found: &[&'a [u8]], min_edge: Option<u32>, jpeg_only: bool) -> Option<&'a [u8]> {
     let largest = found.iter().copied().filter(|s| is_dct_jpeg(s) || (!jpeg_only && is_jxl(s))).max_by_key(|s| s.len());
-    let best = min_edge
-        .zip(largest)
-        .and_then(|(min, big)| smallest_covering(&found, big, min))
-        .or(largest)
-        .map(|s| if is_jxl(s) { s.to_vec() } else { trim_eoi(s).to_vec() });
-    // a TIFF raw whose preview no tag points to: one we can't decode (Leaf MOS), or Epson ERF (in its maker note)
-    // Container capability must not remove the scan fallback for unsupported modes and damaged preview pointers.
-    let best = best.or_else(|| {
-        format
-            .filter(|f| {
-                !f.is_supported() || matches!(f, crate::RawFormat::Erf | crate::RawFormat::Orf | crate::RawFormat::Cr2 | crate::RawFormat::Dng)
-            })
-            .and_then(|_| scan_for_jpeg(bytes))
-    });
-    // Hasselblad 3FR / FFF carry no JPEG, only uncompressed RGB images: one wrapped as a baseline TIFF
-    #[cfg(feature = "hasselblad")]
-    let best = best.or_else(|| (format == Some(crate::RawFormat::CfaTiff)).then(|| crate::hasselblad::rgb_preview(&tiff, bytes)).flatten());
-    best
+    min_edge.zip(largest).and_then(|(min, big)| smallest_covering(found, big, min)).or(largest)
+}
+
+/// How many leading bytes of a candidate [`bound_candidates`], [`choose`] and [`smallest_covering`] look at: the
+/// JPEG's marker segments up to its first frame header and that header (the walk [`first_frame_within`] makes, plus
+/// what [`jpeg_frame`] reads), or a JPEG XL signature. A walk that meets a byte the caller has not loaded stops
+/// inside the reach, so a caller that loads the reach and asks again ends with the walk the whole file gives.
+fn head_reach(b: &[u8]) -> usize {
+    let mut reach = 12usize; // the JPEG XL container signature ([`is_jxl`]), and SOI plus a first marker
+    let mut i = 2usize;
+    while i.saturating_add(4) <= b.len() {
+        reach = reach.max(i + 4);
+        if b[i] != 0xff {
+            break;
+        }
+        let m = b[i + 1];
+        if m == 0xff {
+            i += 1;
+            continue;
+        }
+        if matches!(m, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xcb | 0xcd..=0xcf) {
+            reach = reach.max(i.saturating_add(10)); // `jpeg_frame`: height, width, components
+            break;
+        }
+        if matches!(m, 0xda | 0xd9) {
+            break;
+        }
+        i = i.saturating_add(2 + usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]])));
+    }
+    reach.min(b.len())
+}
+
+/// Bytes at the end of a candidate loaded so [`trim_eoi`] can find its end marker without the rest: a JPEG's EOI
+/// with the padding a camera leaves after it.
+const TAIL: usize = 4096;
+
+/// Bytes past an unfinished head asked for with it, so a long run of APP segments takes one round, not one per
+/// segment.
+const HEAD_ROOM: u64 = 64 * 1024;
+
+/// What [`embedded_preview_covering`]`(bytes, min_edge)` reads of a TIFF-based raw once everything but its large
+/// image data is loaded (see [`crate::sparse::preview_plan_covering`]): the head and tail of every preview its tags
+/// point at, then the one it takes, whole. Only that preview is read, so a grid thumbnail of a raw whose full-size JPEG
+/// sits beside a small copy reads the small one.
+pub(crate) fn covering_plan(bytes: &[u8], loaded: &crate::sparse::Ranges, min_edge: u32) -> crate::sparse::HeaderPlan {
+    use crate::sparse::{HeaderPlan, Ranges};
+    let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
+    let found = tiff_candidates(bytes, &tiff);
+    let base = bytes.as_ptr() as usize;
+    // every candidate is a slice of `bytes`: its place in the file
+    let at = |s: &[u8]| -> Option<(u64, u64)> {
+        let start = (s.as_ptr() as usize).checked_sub(base)?;
+        Some((start as u64, start.checked_add(s.len()).filter(|&e| e <= bytes.len())? as u64))
+    };
+    let mut need = Ranges::new();
+    for s in &found {
+        let Some((start, end)) = at(s) else { return HeaderPlan::Whole("a preview outside the file") };
+        // A span cut short at the file's end was found by scanning it for its end marker (`file_span`): read whole.
+        if end == bytes.len() as u64 {
+            need.extend(loaded.gaps(start, end).spans().iter().copied());
+            continue;
+        }
+        let head_end = start.saturating_add(head_reach(s) as u64);
+        if !loaded.contains(start, head_end) {
+            need.extend(loaded.gaps(start, head_end.saturating_add(HEAD_ROOM).min(end)).spans().iter().copied());
+        }
+        let tail_start = end.saturating_sub(TAIL as u64).max(start);
+        if !loaded.contains(tail_start, end) {
+            need.extend(loaded.gaps(tail_start, end).spans().iter().copied());
+        } else if !s[(tail_start - start) as usize..].windows(2).any(|w| w == [0xff, 0xd9]) {
+            // no end marker in the tail: where `trim_eoi` cuts it depends on the rest
+            need.extend(loaded.gaps(start, end).spans().iter().copied());
+        }
+    }
+    if !need.is_empty() {
+        return HeaderPlan::Need(need);
+    }
+    let mut bounded = found;
+    bound_candidates(&mut bounded, bytes.len());
+    let Some(chosen) = choose(&bounded, Some(min_edge), false) else { return HeaderPlan::Whole("no preview its tags point at") };
+    let Some((start, end)) = at(chosen) else { return HeaderPlan::Whole("a preview outside the file") };
+    if loaded.contains(start, end) { HeaderPlan::Ready } else { HeaderPlan::Need(loaded.gaps(start, end)) }
 }
 
 /// Drops candidate ranges that repeat an earlier one, that are not a displayable JPEG or JPEG XL, and valid ones
